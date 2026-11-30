@@ -1,0 +1,99 @@
+name: Build Mealie (legacy CPU)
+
+on:
+  schedule:
+    - cron: "17 9 * * *"        # daily, 09:17 UTC
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Mealie tag to build (blank = latest release)"
+        required: false
+      force:
+        description: "Rebuild even if this tag already exists"
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths: [Dockerfile, .github/workflows/build.yml]
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve Mealie tag
+        id: meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          TAG="${INPUT_TAG:-$(gh api repos/mealie-recipes/mealie/releases/latest --jq .tag_name)}"
+          OWNER="${GITHUB_REPOSITORY_OWNER,,}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "image=ghcr.io/$OWNER/mealie" >> "$GITHUB_OUTPUT"
+          echo "Mealie tag: $TAG"
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Skip if already built
+        id: check
+        run: |
+          if [ "${{ github.event_name }}" != "push" ] && [ "${{ inputs.force }}" != "true" ]; then
+            if docker manifest inspect "${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}" >/dev/null 2>&1; then
+              echo "Already built; skipping."
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v3
+        if: steps.check.outputs.skip != 'true'
+
+      - name: Build (local, for testing)
+        if: steps.check.outputs.skip != 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          build-args: MEALIE_TAG=${{ steps.meta.outputs.tag }}
+          tags: mealie-test:local
+          load: true
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Verify NumPy has no CPU baseline
+        if: steps.check.outputs.skip != 'true'
+        run: |
+          docker run --rm --entrypoint /opt/mealie/bin/python mealie-test:local -c '
+          import numpy, numpy._core._multiarray_umath as m
+          print("numpy", numpy.__version__, "baseline:", m.__cpu_baseline__)
+          assert not m.__cpu_baseline__, "NumPy still has a CPU baseline"
+          import ingredient_parser, mealie
+          print("imports OK")
+          '
+
+      - name: Push
+        if: steps.check.outputs.skip != 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          build-args: MEALIE_TAG=${{ steps.meta.outputs.tag }}
+          push: true
+          cache-from: type=gha
+          tags: |
+            ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}
+            ${{ steps.meta.outputs.image }}:latest
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.description=Mealie ${{ steps.meta.outputs.tag }} with NumPy built for pre-x86-64-v2 CPUs
